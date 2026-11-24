@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>FastWindows</AssemblyName>
+    <RootNamespace>SoDMods.FastWindows</RootNamespace>
+    <Version>0.1.0</Version>
+    <Description>Game windows like Settings open without the long freeze</Description>
+  </PropertyGroup>
+</Project>
