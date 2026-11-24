@@ -20,7 +20,12 @@ namespace SoDMods.FastWindows;
 ///    instead of the game's async load (~6 frames). This needs (1): reopening from a kept bundle whose textures the
 ///    game unloaded reloads them one by one on the main thread, which was slower than loading the bundle fresh.
 ///
-/// Result: ~1450 ms -> ~150 ms (one frame: instantiating the window and its Initialize).
+/// 3. Reusing the window (Settings opened from the HUD: Esc, toolbar button, avatar menu): closing hides it instead
+///    of destroying it, and the next open shows it again and reruns UiOptions.Initialize, which re-reads every
+///    setting into it, selects Audio/Visual and makes it exclusive. Opening is then as cheap as closing. A scene
+///    change destroys the hidden window; the next open then builds one as in (2).
+///
+/// Result: ~1450 ms -> ~60 ms building a window in one frame, and close to nothing when reusing one.
 /// </summary>
 internal static class Patches
 {
@@ -31,9 +36,11 @@ internal static class Patches
     public static string Install()
     {
         harmony.UnpatchSelf();
+        DestroyHiddenWindows(); // e.g. kept by a previous version (hot reload)
         harmony.Patch(AccessTools.Method(typeof(AtlasManager), nameof(AtlasManager.AddReference), new[] { typeof(UIAtlas) }),
                       prefix: new HarmonyMethod(typeof(Patches), nameof(AddReferencePrefix)));
-        harmony.Patch(AccessTools.Method(typeof(UiOptions), nameof(UiOptions.Destroy)), prefix: new HarmonyMethod(typeof(Patches), nameof(KeepSettingsBundle)));
+        harmony.Patch(AccessTools.Method(typeof(UiOptions), nameof(UiOptions.Destroy)), prefix: new HarmonyMethod(typeof(Patches), nameof(DestroyPrefix)));
+        harmony.Patch(AccessTools.Method(typeof(UiToolbar), nameof(UiToolbar.OptionsBundleReady)), postfix: new HarmonyMethod(typeof(Patches), nameof(RememberHudWindow)));
         harmony.Patch(AccessTools.Method(typeof(RsResourceManager), nameof(RsResourceManager.LoadAssetFromBundle),
                                          new[] { typeof(string), typeof(string), typeof(RsResourceEventHandler), typeof(Type), typeof(bool), typeof(object) }),
                       prefix: new HarmonyMethod(typeof(Patches), nameof(LoadNowPrefix)));
@@ -41,7 +48,11 @@ internal static class Patches
         return "Fast Windows installed";
     }
 
-    public static void Uninstall() => harmony.UnpatchSelf();
+    public static void Uninstall()
+    {
+        harmony.UnpatchSelf();
+        DestroyHiddenWindows();
+    }
 
     private static bool AddReferencePrefix(UIAtlas atlas, ref UIAtlas __result)
     {
@@ -56,8 +67,55 @@ internal static class Patches
         return false;
     }
 
-    // The window would release the bundle (RsResourceManager.Unload(_BundlePath)) right after destroying itself.
-    private static void KeepSettingsBundle(UiOptions __instance) => __instance._BundlePath = string.Empty;
+    // ------------------------------------------------------------------ reusing the Settings window
+
+    private static UiOptions hudWindow; // the Settings window the HUD opened (UiToolbar.OptionsBundleReady)
+    private static UiOptions hidden;    // ... once closed: inactive, waiting for the next open
+    private static readonly System.Reflection.MethodInfo Initialize = AccessTools.Method(typeof(UiOptions), "Initialize");
+
+    // The HUD's callback just instantiated and named the window.
+    private static void RememberHudWindow(RsResourceLoadEvent inEvent)
+    {
+        if (inEvent == RsResourceLoadEvent.COMPLETE)
+            hudWindow = UnityEngine.GameObject.Find("PfUiOptions")?.GetComponent<UiOptions>();
+    }
+
+    // UiOptions.Destroy (back button / Esc and the other exits). Other openers' windows (profile select, dragon taxi)
+    // are destroyed as usual, but keep the bundle loaded: the window would release it right after destroying itself.
+    private static bool DestroyPrefix(UiOptions __instance)
+    {
+        __instance._BundlePath = string.Empty;
+        if (__instance != hudWindow)
+            return true;
+        if (hidden != null && hidden != __instance)
+            UnityEngine.Object.Destroy(hidden.gameObject);
+        foreach (KAUI ui in __instance.GetComponentsInChildren<KAUI>(true))
+            KAUI.RemoveExclusive(ui); // destroying it would have dropped it from the exclusive list
+        __instance.gameObject.SetActive(false);
+        hidden = __instance;
+        return false;
+    }
+
+    /// <summary>Shows the hidden window again, as the HUD's callback plus UiOptions.Start would set up a new one.</summary>
+    private static bool ShowHidden()
+    {
+        if (hidden == null) // also after a scene change destroyed it
+            return false;
+        UiOptions ui = hidden;
+        hidden = null;
+        ui.gameObject.SetActive(true);
+        Initialize.Invoke(ui, null);
+        KAUICursorManager.SetDefaultCursor("Arrow");
+        return true;
+    }
+
+    private static void DestroyHiddenWindows()
+    {
+        foreach (UiOptions ui in UnityEngine.Resources.FindObjectsOfTypeAll<UiOptions>())
+            if (ui.gameObject.scene.IsValid() && !ui.gameObject.activeSelf)
+                UnityEngine.Object.Destroy(ui.gameObject);
+        hidden = null;
+    }
 
     // ------------------------------------------------------------------ the Settings bundle
 
@@ -86,8 +144,11 @@ internal static class Patches
     // bundle in memory, load the prefab synchronously (it counts a reference, like the async path) and call back now.
     private static bool LoadNowPrefix(string inBundleURL, string inAssetName, RsResourceEventHandler inCallback, Type inType, object inUserData)
     {
-        if (inCallback == null || !KnowSettings() || inAssetName != settingsAsset ||
-            RsResourceManager.FormatBundleURL(inBundleURL) != settingsBundle || !SettingsBundleReady())
+        if (inCallback == null || !KnowSettings() || inAssetName != settingsAsset || RsResourceManager.FormatBundleURL(inBundleURL) != settingsBundle)
+            return true;
+        if (inCallback.Target is UiToolbar && ShowHidden())
+            return false;
+        if (!SettingsBundleReady())
             return true;
         object prefab = RsResourceManager.LoadAssetFromBundle(inBundleURL, inAssetName, inType);
         if (prefab == null)
