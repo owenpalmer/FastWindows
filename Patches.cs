@@ -22,8 +22,9 @@ namespace SoDMods.FastWindows;
 ///
 /// 3. Reusing the window (Settings opened from the HUD: Esc, toolbar button, avatar menu): closing hides it instead
 ///    of destroying it, and the next open shows it again and reruns UiOptions.Initialize, which re-reads every
-///    setting into it, selects Audio/Visual and makes it exclusive. Opening is then as cheap as closing. A scene
-///    change destroys the hidden window; the next open then builds one as in (2).
+///    setting into it and makes it exclusive (its menus' Init, which adds their buttons, only runs once). It also
+///    shows the Audio/Visual page, so we reselect the tab that's still highlighted. Opening is then as cheap as
+///    closing. A scene change destroys the hidden window; the next open then builds one as in (2).
 ///
 /// Result: ~1450 ms -> ~60 ms building a window in one frame, and close to nothing when reusing one.
 /// </summary>
@@ -41,6 +42,7 @@ internal static class Patches
                       prefix: new HarmonyMethod(typeof(Patches), nameof(AddReferencePrefix)));
         harmony.Patch(AccessTools.Method(typeof(UiOptions), nameof(UiOptions.Destroy)), prefix: new HarmonyMethod(typeof(Patches), nameof(DestroyPrefix)));
         harmony.Patch(AccessTools.Method(typeof(UiToolbar), nameof(UiToolbar.OptionsBundleReady)), postfix: new HarmonyMethod(typeof(Patches), nameof(RememberHudWindow)));
+        harmony.Patch(AccessTools.Method(typeof(UiSettingsMenu), nameof(UiSettingsMenu.Init)), prefix: new HarmonyMethod(typeof(Patches), nameof(InitMenuOnce)));
         harmony.Patch(AccessTools.Method(typeof(RsResourceManager), nameof(RsResourceManager.LoadAssetFromBundle),
                                          new[] { typeof(string), typeof(string), typeof(RsResourceEventHandler), typeof(Type), typeof(bool), typeof(object) }),
                       prefix: new HarmonyMethod(typeof(Patches), nameof(LoadNowPrefix)));
@@ -105,9 +107,19 @@ internal static class Patches
         hidden = null;
         ui.gameObject.SetActive(true);
         Initialize.Invoke(ui, null);
+        // Initialize shows the Audio/Visual page, but the tab buttons keep the last selection: click that tab again
+        // so the page matches (ModSettings' Mods tab included: it's shown from UiOptions.OnClick too).
+        UnityEngine.Transform tabs = ui.transform.Find("Anchor-Center/Tabs");
+        KAToggleButton selected = tabs == null ? null : System.Linq.Enumerable.FirstOrDefault(tabs.GetComponentsInChildren<KAToggleButton>(true), t => t.IsChecked());
+        if (selected != null)
+            ui.OnClick(selected);
         KAUICursorManager.SetDefaultCursor("Arrow");
         return true;
     }
+
+    // UiOptions.Initialize fills its Gameplay and Account menus with UiSettingsMenu.Init, which adds the buttons
+    // every time; a reused window already has them.
+    private static bool InitMenuOnce(UiSettingsMenu __instance) => __instance.GetNumItems() == 0;
 
     private static void DestroyHiddenWindows()
     {
